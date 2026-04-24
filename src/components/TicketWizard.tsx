@@ -1,17 +1,11 @@
 import { useState } from 'react';
-import { Ticket, ArrowLeft, ArrowRight, Send, CheckCircle } from 'lucide-react';
-import StepIndicator from './wizard/StepIndicator';
+import { Ticket, Send, CheckCircle } from 'lucide-react';
 import Step1Details from './wizard/Step1Details';
 import Step2Pricing from './wizard/Step2Pricing';
+import Step3AddOns from './wizard/Step3AddOns';
 import Step3Review from './wizard/Step3Review';
 import { TicketDraft } from '../types/ticket';
-import { supabase } from '../lib/supabase';
-
-const STEPS = [
-  { label: 'Event Details', description: 'Basic info' },
-  { label: 'Pricing & Add-ons', description: 'Tiers & extras' },
-  { label: 'Review', description: 'Confirm & publish' },
-];
+import { isSupabaseConfigured, supabase } from '../lib/supabase';
 
 const emptyDraft = (): TicketDraft => ({
   title: '',
@@ -23,22 +17,24 @@ const emptyDraft = (): TicketDraft => ({
   total_capacity: 0,
   cover_image_url: '',
   pricingSlabs: [],
+  addOns: [],
 });
 
 type S1Errors = Partial<Record<keyof TicketDraft, string>>;
 type S2Errors = { slabs?: string };
+type S3Errors = { addOns?: string };
 
 export default function TicketWizard() {
-  const [step, setStep] = useState(0);
   const [draft, setDraft] = useState<TicketDraft>(emptyDraft);
   const [s1Errors, setS1Errors] = useState<S1Errors>({});
   const [s2Errors, setS2Errors] = useState<S2Errors>({});
+  const [s3Errors, setS3Errors] = useState<S3Errors>({});
   const [submitting, setSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(false);
   const [submitError, setSubmitError] = useState('');
 
   function patch(p: Partial<TicketDraft>) {
-    setDraft(d => ({ ...d, ...p }));
+    setDraft((d) => ({ ...d, ...p }));
   }
 
   function validateStep1(): boolean {
@@ -47,7 +43,8 @@ export default function TicketWizard() {
     if (!draft.category) errs.category = 'Category is required';
     if (!draft.event_date) errs.event_date = 'Event date is required';
     if (!draft.venue.trim()) errs.venue = 'Venue is required';
-    if (!draft.total_capacity || draft.total_capacity < 1) errs.total_capacity = 'Capacity must be at least 1';
+    if (!draft.total_capacity || draft.total_capacity < 1)
+      errs.total_capacity = 'Capacity must be at least 1';
     setS1Errors(errs);
     return Object.keys(errs).length === 0;
   }
@@ -55,33 +52,51 @@ export default function TicketWizard() {
   function validateStep2(): boolean {
     const errs: S2Errors = {};
     if (draft.pricingSlabs.length === 0) {
-      errs.slabs = 'Add at least one pricing tier before continuing.';
+      errs.slabs = 'Add at least one pricing slab before publishing.';
     } else {
-      const invalid = draft.pricingSlabs.some(s => !s.name.trim());
-      if (invalid) errs.slabs = 'All pricing tiers must have a name.';
+      const invalid = draft.pricingSlabs.some((s) => !s.name.trim());
+      if (invalid) errs.slabs = 'All pricing slabs must have a name.';
     }
     setS2Errors(errs);
     return Object.keys(errs).length === 0;
   }
 
-  function next() {
-    if (step === 0 && !validateStep1()) return;
-    if (step === 1 && !validateStep2()) return;
-    setStep(s => Math.min(s + 1, STEPS.length - 1));
-  }
-
-  function back() {
-    setStep(s => Math.max(s - 1, 0));
+  function validateStep3(): boolean {
+    const errs: S3Errors = {};
+    const invalidCategory = draft.addOns.some((a) => !a.name.trim());
+    const invalidSlabs = draft.addOns.some((a) => a.slabs.some(s => !s.name.trim()));
+    if (invalidCategory || invalidSlabs) {
+      errs.addOns = 'All add-ons and their pricing options must have names.';
+    }
+    setS3Errors(errs);
+    return Object.keys(errs).length === 0;
   }
 
   async function submit() {
+    if (!isSupabaseConfigured || !supabase) {
+      setSubmitError(
+        'Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in a .env file, then restart the dev server.',
+      );
+      return;
+    }
+
+    const ok1 = validateStep1();
+    const ok2 = validateStep2();
+    const ok3 = validateStep3();
+    if (!ok1 || !ok2 || !ok3) {
+      setSubmitError('Please fix the highlighted fields before publishing.');
+      return;
+    }
+
     setSubmitting(true);
     setSubmitError('');
     try {
-      const { data: { user } } = await supabase.auth.getUser();
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
       const userId = user?.id ?? '00000000-0000-0000-0000-000000000000';
 
-      // Insert ticket
+      // 1. Insert ticket
       const { data: ticketRow, error: ticketErr } = await supabase
         .from('tickets')
         .insert({
@@ -100,12 +115,12 @@ export default function TicketWizard() {
         .single();
 
       if (ticketErr || !ticketRow) throw new Error(ticketErr?.message ?? 'Failed to create ticket');
-
       const ticketId = ticketRow.id;
 
+      // 2. Insert ticket pricing slabs
       for (let i = 0; i < draft.pricingSlabs.length; i++) {
         const slab = draft.pricingSlabs[i];
-        const { data: slabRow, error: slabErr } = await supabase
+        const { error: slabErr } = await supabase
           .from('pricing_slabs')
           .insert({
             ticket_id: ticketId,
@@ -117,25 +132,24 @@ export default function TicketWizard() {
             sale_start: slab.sale_start || null,
             sale_end: slab.sale_end || null,
             sort_order: i,
-          })
-          .select('id')
-          .single();
+          });
+        if (slabErr) throw new Error(slabErr.message);
+      }
 
-        if (slabErr || !slabRow) throw new Error(slabErr?.message ?? 'Failed to create pricing slab');
-
-        const slabId = slabRow.id;
-
-        if (slab.addOns.length > 0) {
+      // 3. Insert add-ons (independent from ticket slabs)
+      for (const addon of draft.addOns) {
+        if (addon.slabs.length > 0) {
           const { error: addOnErr } = await supabase.from('add_ons').insert(
-            slab.addOns.map(ao => ({
-              pricing_slab_id: slabId,
+            addon.slabs.map((slab) => ({
               ticket_id: ticketId,
-              name: ao.name,
-              description: ao.description,
-              price: ao.price,
-              max_quantity: ao.max_quantity,
-              is_required: ao.is_required,
-            }))
+              pricing_slab_id: null, // Decoupled from ticket tiers
+              type: addon.type,
+              name: `${addon.name} - ${slab.name}`,
+              description: slab.description || addon.description,
+              price: slab.price,
+              max_quantity: slab.capacity || 1,
+              is_required: false,
+            })),
           );
           if (addOnErr) throw new Error(addOnErr.message);
         }
@@ -160,13 +174,11 @@ export default function TicketWizard() {
             <h2 className="text-2xl font-bold text-gray-900">Ticket Published!</h2>
             <p className="text-gray-500 mt-2 text-sm">
               <strong className="text-gray-800">{draft.title}</strong> is live with{' '}
-              {draft.pricingSlabs.length} pricing tier{draft.pricingSlabs.length !== 1 ? 's' : ''} and{' '}
-              {draft.pricingSlabs.reduce((s, sl) => s + sl.addOns.length, 0)} add-on
-              {draft.pricingSlabs.reduce((s, sl) => s + sl.addOns.length, 0) !== 1 ? 's' : ''}.
+              {draft.pricingSlabs.length} ticket tiers and {draft.addOns.length} add-on categories.
             </p>
           </div>
           <button
-            onClick={() => { setSubmitted(false); setDraft(emptyDraft()); setStep(0); }}
+            onClick={() => { setSubmitted(false); setDraft(emptyDraft()); }}
             className="w-full py-3 px-6 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl transition-colors"
           >
             Create Another Ticket
@@ -178,72 +190,67 @@ export default function TicketWizard() {
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-50 to-blue-50 p-4 md:p-8">
-      <div className="max-w-3xl mx-auto">
+      <div className="max-w-6xl mx-auto">
+        {!isSupabaseConfigured && (
+          <div className="mb-6 bg-amber-50 border border-amber-200 rounded-2xl px-5 py-4 text-sm text-amber-900">
+            <div className="font-semibold">Supabase not configured</div>
+            <div className="mt-1 text-amber-800">
+              Create a <code className="px-1.5 py-0.5 bg-amber-100 rounded">.env</code> file with{' '}
+              <code className="px-1.5 py-0.5 bg-amber-100 rounded">VITE_SUPABASE_URL</code> and{' '}
+              <code className="px-1.5 py-0.5 bg-amber-100 rounded">VITE_SUPABASE_ANON_KEY</code>,
+              then restart the dev server. You can still fill the form, but publishing is disabled.
+            </div>
+          </div>
+        )}
+
         {/* Header */}
-        <div className="flex items-center gap-3 mb-8">
-          <div className="w-10 h-10 bg-blue-600 rounded-xl flex items-center justify-center shadow-md">
-            <Ticket size={20} className="text-white" />
+        <div className="mb-6 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 bg-blue-600 rounded-xl flex items-center justify-center shadow-md">
+              <Ticket size={20} className="text-white" />
+            </div>
+            <div>
+              <h1 className="text-2xl font-bold text-gray-900">Ticket Wizard</h1>
+              <p className="text-sm text-gray-500">Configure ticket tiers and independent add-ons.</p>
+            </div>
           </div>
-          <div>
-            <h1 className="text-2xl font-bold text-gray-900">Create Ticket</h1>
-            <p className="text-sm text-gray-500">Set up your event, pricing, and extras in 3 simple steps.</p>
-          </div>
-        </div>
-
-        {/* Step indicator */}
-        <div className="bg-white rounded-2xl shadow-sm border border-gray-100 px-6 py-5 mb-6">
-          <StepIndicator steps={STEPS} current={step} />
-        </div>
-
-        {/* Step content */}
-        <div className="bg-white rounded-2xl shadow-sm border border-gray-100 px-6 py-7 mb-6">
-          {step === 0 && <Step1Details data={draft} onChange={patch} errors={s1Errors} />}
-          {step === 1 && <Step2Pricing data={draft} onChange={patch} errors={s2Errors} />}
-          {step === 2 && <Step3Review data={draft} />}
-        </div>
-
-        {/* Navigation */}
-        <div className="flex items-center justify-between gap-4">
           <button
-            onClick={back}
-            disabled={step === 0}
-            className="flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-gray-600 bg-white border border-gray-200 rounded-xl hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shadow-sm"
+            onClick={submit}
+            disabled={submitting || !isSupabaseConfigured}
+            className="flex items-center gap-2 px-6 py-2.5 text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl shadow-md transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
           >
-            <ArrowLeft size={16} />
-            Back
+            {submitting ? (
+              <>
+                <span className="w-4 h-4 border-2 border-white/50 border-t-white rounded-full animate-spin" />
+                Publishing...
+              </>
+            ) : (
+              <>
+                <Send size={16} />
+                Publish Ticket
+              </>
+            )}
           </button>
+        </div>
 
-          <div className="flex items-center gap-2 text-xs text-gray-400">
-            Step {step + 1} of {STEPS.length}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <div className="lg:col-span-7 space-y-6">
+            <div className="bg-white rounded-2xl shadow-sm border border-gray-100 px-6 py-7">
+              <Step1Details data={draft} onChange={patch} errors={s1Errors} />
+            </div>
+            <div className="bg-white rounded-2xl shadow-sm border border-gray-100 px-6 py-7">
+              <Step2Pricing data={draft} onChange={patch} errors={s2Errors} />
+            </div>
+            <div className="bg-white rounded-2xl shadow-sm border border-gray-100 px-6 py-7">
+              <Step3AddOns data={draft} onChange={patch} errors={s3Errors} />
+            </div>
           </div>
 
-          {step < STEPS.length - 1 ? (
-            <button
-              onClick={next}
-              className="flex items-center gap-2 px-6 py-2.5 text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-xl shadow-md transition-colors"
-            >
-              Continue
-              <ArrowRight size={16} />
-            </button>
-          ) : (
-            <button
-              onClick={submit}
-              disabled={submitting}
-              className="flex items-center gap-2 px-6 py-2.5 text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl shadow-md transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
-            >
-              {submitting ? (
-                <>
-                  <span className="w-4 h-4 border-2 border-white/50 border-t-white rounded-full animate-spin" />
-                  Publishing...
-                </>
-              ) : (
-                <>
-                  <Send size={16} />
-                  Publish Ticket
-                </>
-              )}
-            </button>
-          )}
+          <div className="lg:col-span-5 lg:sticky lg:top-6">
+            <div className="bg-white rounded-2xl shadow-sm border border-gray-100 px-6 py-7">
+              <Step3Review data={draft} />
+            </div>
+          </div>
         </div>
 
         {submitError && (

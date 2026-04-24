@@ -1,11 +1,14 @@
-export type AddOnDraft = {
-  id: string;
-  name: string;
-  description: string;
-  price: number;
-  max_quantity: number;
-  is_required: boolean;
-};
+export const ADDON_TYPES = [
+  'Food & Beverage',
+  'Transport',
+  'Merchandise',
+  'Accommodation',
+  'Activity',
+  'Workshop',
+  'Other',
+] as const;
+
+export type AddOnType = typeof ADDON_TYPES[number];
 
 export type PricingSlabDraft = {
   id: string;
@@ -16,7 +19,15 @@ export type PricingSlabDraft = {
   capacity: number;
   sale_start: string;
   sale_end: string;
-  addOns: AddOnDraft[];
+};
+
+export type AddOnDraft = {
+  id: string;
+  type: AddOnType;
+  name: string;
+  description: string;
+  /** Add-ons now have their own independent list of pricing slabs/options */
+  slabs: PricingSlabDraft[];
 };
 
 export type TicketDraft = {
@@ -28,7 +39,10 @@ export type TicketDraft = {
   venue: string;
   total_capacity: number;
   cover_image_url: string;
+  /** Slabs for the main ticket (General Admission, VIP, etc.) */
   pricingSlabs: PricingSlabDraft[];
+  /** List of add-ons, each containing its own internal slabs */
+  addOns: AddOnDraft[];
 };
 
 export const CATEGORIES = [
